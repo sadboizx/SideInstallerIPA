@@ -203,11 +203,23 @@ final class Engine: ObservableObject {
     @Published var installSource: InstallSource = .sideStore
     // Which release track to pull that build from (stable or nightly).
     @Published var releaseChannel: ReleaseChannel = .stable
-    /// The track the selected build is installed from: the picked one, or
-    /// stable for a build that has no nightly.
+    /// The track the selected build is installed from: the picked one, or the
+    /// only one the build offers.
     var selectedChannel: ReleaseChannel {
-        installSource.hasNightly ? releaseChannel : .stable
+        let offered = channels(for: installSource)
+        return offered.contains(releaseChannel) ? releaseChannel : offered[0]
     }
+    /// The channels the picker offers for `source`.
+    func channels(for source: InstallSource) -> [ReleaseChannel] {
+        source.channels(stableReleased: source.firstStableVersion == nil || stableReleased.contains(source))
+    }
+    /// Builds whose stable channel waits for a first release (Madeira, until
+    /// 0.2.0) that GitHub has shown is out. Remembered across launches and
+    /// checked again whenever the build is picked (`checkStableRelease`).
+    @Published private(set) var stableReleased: Set<InstallSource> =
+        Set((UserDefaults.standard.stringArray(forKey: Engine.stableReleasedKey) ?? [])
+            .compactMap(InstallSource.init(rawValue:)))
+    private static let stableReleasedKey = "stableReleased"
     /// Versions picked under Advanced, per build and channel; a missing entry
     /// installs the latest release. Not persisted, like the channel.
     @Published private var pickedVersions: [InstallSource: [ReleaseChannel: ReleaseVersion]] = [:]
@@ -262,6 +274,21 @@ final class Engine: ObservableObject {
     }
 
     var canSelfPair: Bool { Engine.deviceCanSelfPair }
+
+    /// Whether Developer Mode is on, from the `security.mac.amfi.developer_mode_status`
+    /// sysctl AMFI publishes; nil when this iOS won't let the app read it.
+    /// Static so non-isolated code can read it.
+    static var developerModeIsOn: Bool? {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("security.mac.amfi.developer_mode_status", &value, &size, nil, 0) == 0,
+              size == MemoryLayout<Int32>.size else { return nil }
+        return value != 0
+    }
+
+    /// True when SideInstaller runs as a LiveContainer guest. iOS then applies
+    /// LiveContainer's Info.plist to the process, not SideInstaller's.
+    static var runsInLiveContainer: Bool { getenv("LC_HOME_PATH") != nil }
 
     /// False from iOS 26.4 on, where lockdownd hangs up on a connection that
     /// reaches it through a loopback VPN, on its first request. A lockdown pair
@@ -394,21 +421,30 @@ final class Engine: ObservableObject {
     private var lastFullTunnelProbe: (key: String, result: NetworkStatus.ProbeResult, date: Date)?
     private var fullTunnelProbe: (key: String, task: Task<NetworkStatus.ProbeResult, Never>)?
 
+    /// The build installed, or being installed: the one picked, or the build
+    /// of SideInstaller's own that a custom IPA turned out to be, which is set
+    /// up just like that build's download.
+    private var installedBuild: InstallSource {
+        let source = downloadedSource ?? installSource
+        guard source == .custom else { return source }
+        return recognizedSource ?? .custom
+    }
+
     /// True when the installed build is LiveContainer + SideStore.
     var installedIsLiveContainer: Bool {
-        (downloadedSource ?? installSource) == .liveContainer
+        installedBuild == .liveContainer
     }
 
     /// Name of the build that was installed, or is selected.
     var installedSourceName: String {
-        let source = downloadedSource ?? installSource
+        let source = installedBuild
         if source == .custom, let signed = signedDisplayName { return signed }
         return source.displayName
     }
 
     /// Home-screen name of the app that landed on the device.
     var installedAppName: String {
-        (downloadedSource ?? installSource).pairingAppDisplayName
+        installedBuild.pairingAppDisplayName
             ?? signedDisplayName
             ?? L("your app")
     }
@@ -438,11 +474,16 @@ final class Engine: ObservableObject {
     private var downloadedSource: InstallSource?
     private var downloadedChannel: ReleaseChannel?
     private var downloadedVersion: String?
+    /// For a custom IPA, the build of SideInstaller's own it is, if it is one
+    /// (`IPALibrary.knownSource`).
+    private var recognizedSource: InstallSource?
     @Published var signedAppPath: String?
     /// CFBundleDisplayName read off the signed bundle.
     @Published private(set) var signedDisplayName: String?
     /// Filename of the IPA imported for `InstallSource.custom`, if any.
     @Published private(set) var customIPAName: String?
+    /// The build of SideInstaller's own that the imported IPA is, if it is one.
+    @Published private(set) var customIPABuild: InstallSource?
     /// True while a picked IPA is being copied in.
     @Published private(set) var isImportingIPA = false
     /// Download progress of a link import (0…1); nil for file imports.
@@ -491,7 +532,9 @@ final class Engine: ObservableObject {
         // Refresh the anisette server picker from the live community list.
         loadAnisetteServers()
         // Reflect an IPA imported in an earlier run.
-        customIPAName = IPALibrary.customImport()?.url.lastPathComponent
+        showCustomImport(IPALibrary.customImport()?.url)
+        // A Madeira CI build from before Madeira had channels is its nightly.
+        IPALibrary.moveMadeiraCIBuildsToNightly()
     }
 
     // MARK: - Anisette servers
@@ -697,8 +740,9 @@ final class Engine: ObservableObject {
                 try await signInStep()
                 try await download()
                 // Signing registers App IDs, which a free Apple ID has few of,
-                // so an imported IPA waits for the go-ahead first.
-                if downloadedSource == .custom {
+                // so an imported IPA waits for the go-ahead first, unless it's
+                // one of SideInstaller's own builds, installed like its download.
+                if installedBuild == .custom {
                     try await confirmAppIDCost()
                 }
                 // Most of the app is the same signed or not, so that part goes
@@ -1206,6 +1250,18 @@ final class Engine: ObservableObject {
                     log("Apple ID credentials rejected: \(failure)")
                     throw EngineError.message(Self.credentialErrorMessage)
                 }
+                // Not logged in through a server on Apple's Android library
+                // (-80046): nothing reached Apple, and the server isn't at fault.
+                if Self.isAndroidADISkip(failure) {
+                    log("Skipping anisette \(name): Apple refuses the sign-in token for anisette from its Android library (-80046).")
+                    appleRefusals.recordTokenRefusal(ani)
+                    failures.skip()
+                    if failures.tried == 0, appleRefusals.rulesOutAll(servers[(idx + 1)...]) {
+                        signInStatus = "sign-in failed"
+                        throw EngineError.message(androidADIRefusalMessage(server: ani))
+                    }
+                    continue
+                }
                 log("Anisette \(name) failed: \(failure)")
                 failures.failed(ani, error: failure)
                 anisetteFailed(ani, error: failure)
@@ -1218,6 +1274,16 @@ final class Engine: ObservableObject {
                 // left that report it (`AnisetteServer.AppleRefusals`).
                 if Self.isAppleOutdatedMacRefusal(failure) {
                     appleRefusals.recordOutdated(ani)
+                }
+                // So does Apple refusing the sign-in token for the anisette the
+                // servers of that library share.
+                if Self.isAppleTokenRefusal(failure) {
+                    appleRefusals.recordTokenRefusal(ani)
+                    if appleRefusals.rulesOutAll(servers[(idx + 1)...]) {
+                        signInStatus = "sign-in failed"
+                        log("Apple refused the sign-in token (-80046) — no anisette server of another kind left to try.")
+                        throw EngineError.message(appleTokenRefusalMessage(through: ani))
+                    }
                 }
                 // Apple refusing the device sign-in reports looks the same
                 // through every server reporting it: after two refusals those
@@ -1424,6 +1490,40 @@ final class Engine: ObservableObject {
         return m.contains("-23782") || m.contains("a mac with macos version")
     }
 
+    /// Detects GrandSlam -80046, "This action cannot be completed at this
+    /// time", at the sign-in token request: Apple took the password and the
+    /// code, then turned down the anisette (from its Android library, since
+    /// 2026-10-21). Also isideload's skip of a sign-in through such a server
+    /// (`isAndroidADISkip`), which names the code. Every server on that
+    /// library shares the identity, so the rest of them are skipped
+    /// (`AnisetteServer.AppleRefusals`).
+    static func isAppleTokenRefusal(_ raw: String) -> Bool {
+        raw.contains("-80046")
+    }
+
+    /// Detects isideload's `ANDROID_ADI_SKIP`: a sign-in through a server on
+    /// Apple's Android ADI library wasn't started, so nothing reached Apple.
+    static func isAndroidADISkip(_ raw: String) -> Bool {
+        raw.hasPrefix("login skipped") && raw.contains("-80046")
+    }
+
+    /// The error when the anisette server picked in Settings, the only one
+    /// tried, runs Apple's Android library.
+    func androidADIRefusalMessage(server: String) -> String {
+        L("“%@” makes its anisette data with Apple's Android library, and Apple now refuses to finish signing in through those servers (error -80046), after your password and code. In Settings › Anisette Server, choose Auto or a Mac server such as “SideStore (New)”.",
+          anisetteName(for: server))
+    }
+
+    /// The error when Apple refused the sign-in token through `server` and no
+    /// server of another kind is left.
+    func appleTokenRefusalMessage(through server: String) -> String {
+        if AnisetteServer.library(of: server, in: anisetteServers) == .mac {
+            return L("Apple refused to finish signing in (error -80046), even through a Mac anisette server, the kind it still accepted. Try again later, or check for a SideInstaller update.")
+        }
+        return L("Apple refused to finish signing in through “%@” (error -80046). It now only accepts sign-ins through anisette servers on its macOS library: in Settings › Anisette Server, choose Auto or a Mac server such as “SideStore (New)”.",
+                 anisetteName(for: server))
+    }
+
     /// Detects a sign-in that never reached Apple: sending GrandSlam's URL-bag
     /// request to gsa.apple.com failed. It's the first request of a sign-in and
     /// uses no anisette data, so every anisette server would fail it the same way.
@@ -1527,9 +1627,16 @@ final class Engine: ObservableObject {
                 setStep(.download, .done)
                 return
             }
-            // With the repository gone, the user's own copy is the only way in.
-            if (error as? SideStoreDownloader.DownloadError)?.isRepoUnavailable == true {
-                setGuide(Guides.repoUnavailable(source: src, saveAs: src.fileName(channel)))
+            if let failure = error as? SideStoreDownloader.DownloadError {
+                if failure.isRepoUnavailable {
+                    // With the repository gone, the user's own copy is the only way in.
+                    setGuide(Guides.repoUnavailable(source: src, saveAs: src.fileName(channel)))
+                } else if failure.manualSideloadHelps,
+                          let link = Self.manualDownloadLink(source: src, channel: channel, version: version) {
+                    // Where GitHub can't be reached, a copy fetched another way
+                    // goes in as a custom IPA.
+                    setGuide(Guides.githubUnreachable(source: src, link: link))
+                }
             }
             // Renaming a file to the build's name helps only the latest build.
             if version == nil { logImportHint(for: error, source: src, channel: channel) }
@@ -1606,9 +1713,26 @@ final class Engine: ObservableObject {
         downloadedSource = source
         downloadedChannel = channel
         downloadedVersion = version
+        recognizedSource = source == .custom ? IPALibrary.knownSource(ofIPAAt: url) : nil
     }
 
     // MARK: Versions to pick from (Advanced)
+
+    /// Asks GitHub whether `source`'s stable channel has its first release yet,
+    /// for a build whose stable channel waits for one (Madeira). One request
+    /// to the website, which has no hourly limit; no answer keeps what was
+    /// known. Not applied during a run, which has already picked its channel.
+    @MainActor
+    func checkStableRelease(for source: InstallSource) async {
+        guard source.firstStableVersion != nil,
+              let released = await SideStoreDownloader.hasStableRelease(source),
+              released != stableReleased.contains(source), !isRunning else { return }
+        if released { stableReleased.insert(source) } else { stableReleased.remove(source) }
+        UserDefaults.standard.set(stableReleased.map(\.rawValue).sorted(), forKey: Self.stableReleasedKey)
+        log(released
+            ? "\(source.displayName) has a stable release now — offering Stable and Nightly."
+            : "\(source.displayName) has no stable release yet — offering its nightly builds only.")
+    }
 
     /// Lists `source`'s releases for the version picker, unless a list from the
     /// last 15 minutes is at hand. One GitHub API call, which counts against the
@@ -1625,7 +1749,7 @@ final class Engine: ObservableObject {
         do {
             let catalog = try await SideStoreDownloader.releaseCatalog(source: source)
             releaseCatalogs[source] = catalog
-            log("Versions: \(source.displayName) has \(catalog.others[.stable]?.count ?? 0) stable and \(catalog.others[.nightly]?.count ?? 0) pre-release builds besides the latest.")
+            log("Versions: \(source.displayName) has \(catalog.others[.stable]?.count ?? 0) stable and \(catalog.others[.nightly]?.count ?? 0) nightly builds besides the latest.")
         } catch is CancellationError {
             // The picker closed mid-fetch; opening it again retries.
         } catch {
@@ -1646,6 +1770,9 @@ final class Engine: ObservableObject {
         }
         adopt(entry.url, source: source, channel: channel)
         log("Using your own \(entry.url.lastPathComponent) — skipping the download.")
+        if let known = recognizedSource {
+            log("\(entry.url.lastPathComponent) is \(known.displayName): it's set up the same way as SideInstaller's own download.")
+        }
         setStep(.download, .done)
     }
 
@@ -1660,7 +1787,7 @@ final class Engine: ObservableObject {
         log("Importing \(url.lastPathComponent) …")
         do {
             let dest = try await Self.copyImport(from: url)
-            customIPAName = dest.lastPathComponent
+            showCustomImport(dest)
             // Clear the cached path so the next run uses the new file.
             if downloadedSource == .custom { downloadedIPAPath = nil }
             setGuide(nil)
@@ -1704,7 +1831,7 @@ final class Engine: ObservableObject {
             // The download lives in its own staging directory; remove all of it.
             defer { try? FileManager.default.removeItem(at: downloaded.deletingLastPathComponent()) }
             let dest = try await Self.copyImport(from: downloaded)
-            customIPAName = dest.lastPathComponent
+            showCustomImport(dest)
             // Clear the cached path so the next run uses the new file.
             if downloadedSource == .custom { downloadedIPAPath = nil }
             setGuide(nil)
@@ -1778,7 +1905,14 @@ final class Engine: ObservableObject {
     /// Re-read the custom import from disk.
     @MainActor
     func refreshCustomIPA() {
-        customIPAName = IPALibrary.customImport()?.url.lastPathComponent
+        showCustomImport(IPALibrary.customImport()?.url)
+    }
+
+    /// Shows the custom import at `url`, or none, on the Install tab: its name,
+    /// and the build of SideInstaller's own it is.
+    private func showCustomImport(_ url: URL?) {
+        customIPAName = url?.lastPathComponent
+        customIPABuild = url.flatMap(IPALibrary.knownSource(ofIPAAt:))
     }
 
     /// Log the way past a failed download: rename a stray IPA, or fetch one
@@ -1796,7 +1930,17 @@ final class Engine: ObservableObject {
             return
         }
         guard (error as? SideStoreDownloader.DownloadError)?.manualSideloadHelps ?? true else { return }
-        log("Can't reach GitHub? Download \(source.displayName) on another device or through a proxy, rename it to \(wanted), copy it into Files › On My iPhone › SideInstaller, then tap Install again.")
+        log("Can't reach GitHub? Download \(source.displayName) on another device or through a proxy, then import it under Custom .ipa (it's recognized and set up the same way), or rename it to \(wanted) and copy it into Files › On My iPhone › SideInstaller. Then tap Install again.")
+    }
+
+    /// Where to get the build in a browser when SideInstaller can't download
+    /// it: the file itself when it has a fixed link, otherwise the releases page.
+    private static func manualDownloadLink(source: InstallSource, channel: ReleaseChannel,
+                                           version: ReleaseVersion?) -> URL? {
+        let releases = source.repo.flatMap { URL(string: "https://github.com/\($0)/releases") }
+        // A GitHub Actions build comes zipped, so the releases page stands in.
+        if let version { return version.artifactSHA256 == nil ? version.assetURL : releases }
+        return source.downloadURL(channel) ?? releases
     }
 
     // MARK: Step 6 — sign the IPA
@@ -1905,7 +2049,7 @@ final class Engine: ObservableObject {
             // User-fixable failures get an explanatory card. A certificate that
             // already exists offers revoke-and-retry, never revoked automatically.
             if case EngineError.certExists = error {
-                setGuide(Guides.certExists(sideStoreInstalled: sideStoreInstalled))
+                setGuide(Guides.certExists(sideStoreCertificate: canUseSideStoreCertificate))
                 certConflict = true
             }
             if case let EngineError.deviceRegistration(udid, raw) = error {
@@ -1924,10 +2068,17 @@ final class Engine: ObservableObject {
         }
     }
 
-    /// `forMadeira` signs the way Madeira needs: with Increased Memory Limit
-    /// enabled on its App IDs before the profile is requested, and without an
-    /// app group. Madeira renews its own profile and registers its App ID again
-    /// when it runs out; it can restore the first on a new App ID, not the second.
+    /// Every app gets Increased Memory Limit on its App ID before the profile is
+    /// requested, as iLoader 2.4.1 does, unless it's an app store that refreshes
+    /// itself, such as SideStore and LiveContainer + SideStore: SideStore registers
+    /// their App IDs again each week without it, so their next profiles would grant
+    /// less than they're signed with (isideload's `MemoryLimit`). A refusal from
+    /// Apple only leaves it out.
+    ///
+    /// `forMadeira` signs the way Madeira needs: with that capability required,
+    /// and without an app group. Madeira renews its own profile and registers
+    /// its App ID again when it runs out; it can restore the first on a new App
+    /// ID, not the second.
     private func performSign(session: OpaquePointer, ipa: String, udid: String, deviceName: String,
                              pairingFilePath: String, forMadeira: Bool) throws -> String {
         log("Signing \(ipa) …")
@@ -1936,8 +2087,9 @@ final class Engine: ObservableObject {
         }
         var signed: UnsafeMutablePointer<CChar>?
         var error: UnsafeMutablePointer<CChar>?
+        // Memory limit: 1 = required, 2 = where it's safe (see sideinstaller.h).
         let rc = si_sign_ipa(session, ipa, udid, deviceName, pairingFilePath,
-                             forMadeira ? 1 : 0, forMadeira ? 0 : 1, &signed, &error)
+                             forMadeira ? 1 : 2, forMadeira ? 0 : 1, &signed, &error)
         if rc == 0 {
             let path = signed.map { String(cString: $0) } ?? ""
             signed.map { si_string_free($0) }
@@ -2147,7 +2299,7 @@ final class Engine: ObservableObject {
         setStep(.writePairing, .active)
         let path = pairingFilePath ?? PairingController.pairingFilePath()
         // The installed build decides the host app and where the file lands.
-        let source = downloadedSource ?? installSource
+        let source = installedBuild
         // Built on the sign queue, where all isideload calls run, before the
         // device-queue write below; a run starts it during the install.
         let accountConfig: String?
@@ -2236,6 +2388,7 @@ final class Engine: ObservableObject {
         if let home = source.sideStoreHome ?? (signedSideStore ? .standalone : nil) {
             handOffSplitPairing(placementPath: placement, bundleID: bundleID,
                                 appName: appName, home: home, udid: udid)
+            handOffSideStoreAnisette(bundleID: bundleID, appName: appName, home: home)
         }
 
         // Give SideStore the signing certificate so its first sign-in reuses it
@@ -2292,7 +2445,7 @@ final class Engine: ObservableObject {
     /// Starts building the certificate hand-off for the build just signed.
     @MainActor
     private func startAccountConfig() -> Task<String?, Never> {
-        let source = downloadedSource ?? installSource
+        let source = installedBuild
         return Task { @MainActor in await self.accountConfigJSON(source: source) }
     }
 
@@ -2440,7 +2593,7 @@ final class Engine: ObservableObject {
     @MainActor
     private func finishSuccess() {
         finished = true
-        let source = downloadedSource ?? installSource
+        let source = installedBuild
         setGuide(signedAppIsMadeira(source)
                  ? Guides.trustMadeira(holding: madeiraHandoff)
                  : Guides.trust(appName: installedAppName))
@@ -2969,6 +3122,13 @@ final class Engine: ObservableObject {
         Self.appPresence(scheme: "sidestore") != .missing
     }
 
+    /// True when “Use SideStore's certificate” has somewhere to get it: SideStore
+    /// is on this iPhone, or SideInstaller runs inside LiveContainer, which
+    /// keeps SideStore's certificate itself (`LiveContainerCertificate`).
+    var canUseSideStoreCertificate: Bool {
+        Self.runsInLiveContainer || sideStoreInstalled
+    }
+
     /// True unless LiveContainer is known to be missing (see `appPresence`).
     /// Opening it reports when it isn't there.
     var liveContainerInstalled: Bool {
@@ -3010,6 +3170,14 @@ final class Engine: ObservableObject {
         return Set(schemes.map { $0.lowercased() })
     }()
 
+    /// LiveContainer's name on the Home Screen, which the Files app gives its
+    /// folder too; nil outside LiveContainer.
+    static var liveContainerName: String? {
+        guard runsInLiveContainer, let bundle = liveContainerBundle() else { return nil }
+        return bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
+    }
+
     /// LiveContainer's own bundle, from the `+[NSUserDefaults lcMainBundle]`
     /// it adds for the guest app.
     private static func liveContainerBundle() -> Bundle? {
@@ -3038,10 +3206,26 @@ final class Engine: ObservableObject {
         }
     }
 
+    /// True when “Get it from SideStore” has somewhere to get the pairing file:
+    /// SideStore is on this iPhone, or, inside LiveContainer, LiveContainer
+    /// carries the built-in SideStore whose file is read instead. A SideStore
+    /// installed on its own can't hand its file to a LiveContainer guest.
+    var canGetSideStorePairing: Bool {
+        Self.runsInLiveContainer
+            ? LiveContainerSideStorePairing.hasBuiltInSideStore != false
+            : sideStoreInstalled
+    }
+
     /// Opens SideStore, which sends back the pairing file it has as a
     /// `sideinstaller://pairingFile` link. That link asks before importing.
+    /// Inside LiveContainer, which the link can't reach, the pairing file the
+    /// built-in SideStore keeps is read instead, and the same popup asks.
     @MainActor
     func requestSideStorePairing() {
+        if Self.runsInLiveContainer {
+            offerBuiltInSideStorePairing()
+            return
+        }
         guard let url = URL(string: "sidestore://pairing?urlname=\(DeepLink.scheme)") else { return }
         lastError = nil
         sideStorePairingRequestedAt = Date()
@@ -3053,6 +3237,27 @@ final class Engine: ObservableObject {
                 self.lastError = ErrorHelp.explained(L("SideStore isn't installed on this iPhone, so there's no pairing file to get from it."))
                 self.log("⛔️ Pairing import: \(self.lastError ?? "")")
             }
+        }
+    }
+
+    /// Puts up the link popup with the pairing file LiveContainer's built-in
+    /// SideStore keeps (see `LiveContainerSideStorePairing`), or says what to
+    /// do when there's none to be had.
+    @MainActor
+    private func offerBuiltInSideStorePairing() {
+        lastError = nil
+        log("Pairing import: inside LiveContainer, SideStore can't send its pairing file back, so SideInstaller reads the one LiveContainer's built-in SideStore keeps.")
+        switch LiveContainerSideStorePairing.find(log: { self.log($0) }) {
+        case let .found(file, from: names):
+            let link = DeepLink.pairingFile(file)
+            pendingLink = link
+            log("Pairing import: \(link.logDescription), from \(names.joined(separator: " + ")). Waiting for the go-ahead.")
+        case .unreachable:
+            lastError = ErrorHelp.explained(L("In LiveContainer's Multitask Mode, SideInstaller can't open the built-in SideStore's files. Open SideInstaller in LiveContainer without Multitask Mode, then try again, or tap “Import pairing file” and pick the file your computer made."))
+            log("⛔️ Pairing import: \(lastError ?? "")")
+        case .notFound:
+            lastError = ErrorHelp.explained(L("Inside LiveContainer, SideStore can't send its pairing file back to SideInstaller, and LiveContainer's built-in SideStore has none that SideInstaller can use. Tap “Import pairing file” and pick the file your computer made, or import one into SideStore first, then try again here."))
+            log("⛔️ Pairing import: \(lastError ?? "")")
         }
     }
 
@@ -3228,6 +3433,24 @@ final class Engine: ObservableObject {
             log("Set \(appName) to load its \(active) pairing file (/\(prefsPath)), as its own import does.")
         } catch {
             log("⚠️ Couldn't hand \(appName) its pairing in the newer format (\(short(error))). SideStore nightlies from 20 September 2026 on may ask for the pairing file; older builds are set.")
+        }
+    }
+
+    /// Sets SideStore up to sign in the way its users got past Apple's -80046
+    /// (`SideStoreAnisetteHandoff`). After the install, as `handOffSplitPairing`;
+    /// failures only log. Runs on `deviceQueue`.
+    private func handOffSideStoreAnisette(bundleID: String, appName: String, home: SideStoreHome) {
+        let prefsPath = home.preferencesPath(hostBundleID: bundleID)
+        do {
+            var changes: [String] = []
+            try connection.updatePlist(inBundleID: bundleID, containerPath: prefsPath) { prefs in
+                changes = SideStoreAnisetteHandoff.applySettings(to: &prefs)
+            }
+            guard !changes.isEmpty else { return }
+            log("Set \(appName)'s anisette the way SideStore's users get past Apple's -80046: \(changes.joined(separator: ", ")) (/\(prefsPath)).")
+            log("If \(appName)'s own sign-in still fails, use its Settings › User Customizations › Reset adi.pb, with “Keep header customizations” unticked, then sign in again.")
+        } catch {
+            log("⚠️ Couldn't set \(appName)'s anisette settings (\(short(error))). If its sign-in fails with -80046, turn off On-device Anisette and Auto Rotation in its settings and pick “SideStore (New)”.")
         }
     }
 
@@ -3868,6 +4091,25 @@ enum Guides {
             actionLabel: nil, actionURLString: nil)
     }
 
+    /// Shown when the build couldn't be downloaded because GitHub can't be
+    /// reached from here: blocked, filtered or cut off. Where a VPN app is the
+    /// way to GitHub, it can't carry the download, since LocalDevVPN holds the
+    /// one VPN iOS runs. A copy fetched another way goes in as a custom IPA,
+    /// which SideInstaller recognizes and sets up like its own download.
+    static func githubUnreachable(source: InstallSource, link: URL) -> Guide {
+        Guide(
+            title: L("Bring the .ipa yourself"),
+            systemImage: "tray.and.arrow.down",
+            steps: [
+                L("If you reach GitHub through a VPN or proxy app, turn off LocalDevVPN and turn that one on: iOS runs only one VPN at a time."),
+                L("Tap “Get the .ipa” below and save the file, or download it on another device and bring it over."),
+                L("Back in SideInstaller, pick Custom .ipa under Install, tap “Import .ipa” and choose the file. SideInstaller recognizes %@ and sets it up just like its own download.",
+                  source.displayName),
+                L("Turn LocalDevVPN back on, then tap Install."),
+            ],
+            actionLabel: L("Get the .ipa"), actionURLString: link.absoluteString)
+    }
+
     static var pairing: Guide {
         // The Live Activity, or the notification standing in for it, puts the
         // code over Settings; without either it's only in the app.
@@ -3948,15 +4190,15 @@ enum Guides {
     private static let idevicePairURL = "https://github.com/jkcoxson/idevice_pair/releases/latest"
 
     /// Shown when Apple refuses a certificate because one exists (error 7460).
-    /// With SideStore on the iPhone, using its certificate comes first.
-    static func certExists(sideStoreInstalled: Bool) -> Guide {
+    /// When SideStore's certificate can be had, using it comes first.
+    static func certExists(sideStoreCertificate: Bool) -> Guide {
         Guide(
             title: L("A signing certificate already exists"),
             systemImage: "exclamationmark.shield",
             steps: [
                 L("Apple returned error 7460: this Apple ID already has an iOS development certificate, or a request for one is still pending."),
                 L("SideInstaller couldn't reuse it. That happens when the certificate was issued somewhere else — AltStore, SideStore, Sideloadly or Xcode on another device — so the private key it needs isn't on this iPhone."),
-                sideStoreInstalled
+                sideStoreCertificate
                     ? L("If SideStore made it, tap “Use SideStore's certificate” above: SideInstaller signs with that one too, and nothing is revoked.")
                     : nil,
                 L("Use “Revoke and retry” above, or open Certificates in the Tools tab, tap “Load certificates”, and revoke it there."),
@@ -4128,6 +4370,20 @@ struct TwoFactorPrompt: Decodable, Equatable {
     let selectedNumberId: UInt32?
     let lastError: String?
     let numbers: [Number]
+
+    /// The errors isideload itself writes into `lastError` when Apple turns a
+    /// way of getting the code away (`PHONE_CODE_REFUSED`,
+    /// `DEVICE_CODE_UNCONFIRMED` in `apple_account.rs`); keep them in step.
+    static let isideloadErrors: Set<String> = [
+        "Apple won't send a code by text or call to this sign-in, so it was sent to your Apple devices.",
+        "Apple didn't confirm sending a code to your Apple devices. If one arrived, enter it; if not, try another way.",
+    ]
+
+    /// `lastError` as the sheet shows it: Apple's own as it came, isideload's
+    /// in the app's language.
+    var shownError: String? {
+        lastError.map { Self.isideloadErrors.contains($0) ? L($0) : $0 }
+    }
 
     /// For a request that can't be read: the one prompt that always makes sense.
     static let deviceOnly = TwoFactorPrompt(method: .device, selectedNumberId: nil, lastError: nil, numbers: [])

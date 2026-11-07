@@ -2,17 +2,158 @@
 
 All notable changes to SideInstaller are documented here.
 
-## Unreleased
+## 1.6.5
+
+### Added
+- **Madeira gets Stable and Nightly once Madeira 0.2.0 is out.** Until
+  [willfaust/Madeira](https://github.com/willfaust/Madeira) publishes 0.2.0, Madeira installs the
+  newest build of its main branch from GitHub Actions, as before, with nothing to pick. From
+  0.2.0 on, SideInstaller offers Stable and Nightly as it does for SideStore and LiveContainer:
+  Stable installs the newest release, Nightly the newest build of main. Advanced then lists the
+  releases under Stable and recent builds by commit and date under Nightly. A build an earlier
+  version downloaded is kept as the nightly, so it isn't fetched again.
 
 ### Fixed
-- **Proxy VPNs that loop the device's address back to this iPhone now work instead of
-  LocalDevVPN.** ClashMi, Shadowrocket and similar apps can send the Device IP straight back to
-  the iPhone with a direct rule, but since they carry all of the iPhone's traffic, SideInstaller
-  didn't count them as the tunnel: Install waited for it forever, the Pairing and Location pages
-  stayed greyed out, and with “Start LocalDevVPN when needed” on it opened LocalDevVPN, which
-  turned the proxy VPN off (issues #30 and #83). With one of these VPNs on, SideInstaller now
-  checks whether the device answers at the Device IP, which takes half a second at most, and
-  carries on when it does. Nothing changes with LocalDevVPN.
+- **A LiveContainer + SideStore you import is set up like the download.** Where GitHub can't be
+  reached, as in mainland China, the download step can't fetch the build, and the VPN that would
+  reach GitHub can't run beside LocalDevVPN, since iOS runs one VPN at a time (#108). Importing
+  the .ipa as a Custom .ipa got past that step, but left LiveContainer's built-in SideStore
+  without its pairing file and certificate. SideInstaller now recognizes SideStore,
+  LiveContainer + SideStore and Madeira in an imported .ipa, says so under Import .ipa, and sets
+  each up just as it does its own download. When a download can't reach GitHub, a card explains
+  how to bring the .ipa this way.
+- **Apps with an ExtensionKit extension install.** Some apps keep an extension in an Extensions
+  folder rather than PlugIns, such as Mornye's Now Playing remote controls on iOS 27. SideInstaller
+  added your team ID to the app's bundle ID but left those extensions' IDs as they were, so iOS
+  refused the app with “Mismatched bundle IDs” (#110), and it didn't sign them either. They now
+  get the new ID, the app's provisioning profile and a signature of their own, like the
+  extensions in PlugIns.
+- **Apps with data after a binary's signature can be signed.** Signing stopped at “Sign the
+  app” with “cannot grow a code signature that is not at the end of the Mach-O slice” (#109).
+  TrollStore's signer, for one, leaves spare bytes after each signature it writes, so an IPA
+  taken from a TrollStore install could hit this, as could a tweak signed that way.
+  SideInstaller now leaves those bytes where they are and puts the new signature after them.
+- **Side by Side's progress bar moves during the install.** It filled as the download went, but
+  then sat still through “Install on their iPhone” until the app was on, while the step's
+  “% uploaded” line counted up. The bar now fills that step's share as the upload goes too.
+
+### Changed
+- **A certificate can be exported without a password.** The Certificates page's Export no longer
+  insists on one (#99): leave the password empty, and Feather and other signing apps import the
+  .p12 file without one. A Mac's Keychain imports only a file with a password, so choose one for
+  a Mac.
+
+## 1.6.4
+
+### Fixed
+- **“Use SideStore's certificate” works inside LiveContainer.** There, SideStore showed its Export
+  prompt but its certificate never came back, because iOS only opens LiveContainer's links, not
+  SideInstaller's (#95). Inside LiveContainer, SideInstaller now takes the certificate LiveContainer
+  holds instead: its built-in SideStore's, or the copy LiveContainer imported from SideStore. It is
+  checked against your Apple ID as before. If LiveContainer has none yet, SideInstaller says how to
+  import it there.
+- **“Get it from SideStore” works inside LiveContainer.** There, the pairing-file button opened
+  SideStore, but nothing came back, because iOS only opens LiveContainer's links, not
+  SideInstaller's (the same cause as #95). Inside LiveContainer, SideInstaller now reads the
+  pairing file LiveContainer's built-in SideStore keeps and asks before importing it, as before.
+  When there's none to read, or SideInstaller runs in LiveContainer's Multitask Mode, it says what
+  to do instead. The button no longer shows in a LiveContainer without a built-in SideStore,
+  which has no pairing file to give.
+
+## 1.6.3
+
+### Fixed
+- **The device link opens with a pairing file made on a computer.** Before iOS 26.4, “Open the
+  device link” could stop with “peer closed connection without sending TLS close_notify” (#105,
+  #107). iOS closes what an app starts through LocalDevVPN unless the app answers its heartbeat,
+  as SideStore and StikDebug do. SideInstaller now answers it for as long as the link is open.
+
+## 1.6.2
+
+### Added
+- **Apps get Increased Memory Limit.** As iLoader 2.4.1 does, SideInstaller now turns on this
+  capability for an app's App ID when it signs the app, so emulators and other apps that need more
+  memory get it without a trip to Tools › Entitlements. SideStore and LiveContainer + SideStore
+  are left as they were, because SideStore drops the capability when it renews their App IDs each
+  week. If Apple refuses it, the app is signed without it.
+- **Downloads pick up where they stopped.** When the download of SideStore, LiveContainer +
+  SideStore or Madeira stalls or the connection drops, SideInstaller carries on from what it already
+  has instead of starting over, and starts over only if the file was replaced on GitHub meanwhile.
+  A network that can't reach GitHub at all fails as quickly as before.
+- **Sound effects.** Buttons, switches and messages make a short sound: a soft press for the main
+  buttons, clicks for switches, and their own sounds for success, errors and anything that needs
+  you, such as a pairing code. Silent Mode mutes them, and Settings › Sounds turns them off.
+
+### Fixed
+- **Bug reports carry the whole log.** A GitHub link only holds a few thousand characters, so a
+  report's issue got the last lines of the log at most and asked for the report file to be
+  attached, which was easy to miss, and inside LiveContainer the file wasn't where the issue said
+  (#100). When the log doesn't fit in the link, SideInstaller now copies it and says so, and the
+  issue ends with “Paste below this line”. “Copy the full log” copies it again.
+- **Report a problem no longer ends on GitHub's “Whoops, something went wrong!” page.** When the
+  in-app browser wasn't signed in to GitHub, a long report made a sign-in link too long for
+  GitHub. Links are now kept short enough for it.
+- **The pairing port is looked for when 49152 refuses.** When this iPhone refuses the device link
+  on port 49152, SideInstaller asks which port it advertises for remote pairing and tries that one
+  before giving up (#56, #100).
+- **The “refused the connection” message knows whether Developer Mode is on.** It no longer asks to
+  turn on Developer Mode when it's already on, and says plainly when it's off.
+
+### Changed
+- **Madeira comes from its official repository again.** Madeira's own repository now has the
+  self-renewing signing, so Latest installs the newest build of
+  [willfaust/Madeira](https://github.com/willfaust/Madeira)'s main branch from its GitHub Actions
+  runs, instead of a release of the FrizzleM/Madeira fork. GitHub hands those builds only to
+  signed-in accounts, so SideInstaller downloads them through nightly.link and installs one only if
+  it's exactly the file GitHub recorded. The build includes the 32-bit Windows parts the fork's
+  release left out. Advanced lists recent builds by commit and date.
+- **Reports list Device IP, Developer Mode, and whether SideInstaller runs inside LiveContainer.**
+  A log pasted into “What happened?” no longer makes the issue's title: the error does.
+- **Key bytes take one line in the log**, not one line per byte. Private keys stay redacted.
+
+## 1.6.1
+
+### Added
+- **SideInstaller is now in Korean.** Pick 한국어 in Settings › Language, or leave it on Auto
+  with your iPhone set to Korean. Thanks to [kes158](https://github.com/kes158) for the
+  translation (#85), who's now in About › Special thanks.
+
+### Fixed
+- **Apple ID sign-in works again after error -80046.** Since 21 October, Apple takes the password
+  and the verification code, then refuses to finish signing in (“This action cannot be completed
+  at this time”, error -80046) when the anisette data comes from Apple's Android library, which
+  most community servers run. SideInstaller now signs in through the servers that run Apple's
+  macOS library, starting with “SideStore (New)”, and reports a current Mac through them, as
+  SideStore does, instead of the macOS 10.12 they name, which Apple also called too old for some
+  accounts (error -23782). Like SideStore's “Reset adi.pb”, the first sign-in through them makes a
+  new anisette identity, so Apple asks for your verification code once more. If you're signed in
+  already, your saved sign-in keeps working until it expires.
+- **SideStore signs in after SideInstaller installs it.** SideStore starts with its on-device
+  anisette and auto-rotation on, which now end in -80046 too. After installing SideStore, on its
+  own or inside LiveContainer, SideInstaller turns both off and picks “SideStore (New)”, the
+  settings SideStore's users got past -80046 with, and puts client info saved for a Windows PC or
+  an Android phone back to SideStore's default. If SideStore still can't sign in, use its
+  Settings › User Customizations › Reset adi.pb with “Keep header customizations” unticked, then
+  sign in again.
+- **A code Apple won't text no longer ends the sign-in.** Through the Mac servers, Apple has asked
+  for a code by text and then refused to send one. SideInstaller now sends the code to your Apple
+  devices instead, and if Apple won't confirm that either, still asks for the code in case one
+  arrived.
+- **A slow or failing anisette server no longer holds up sign-in.** A server that answers with an
+  error is asked twice more, and one that doesn't answer is left after 20 seconds instead of
+  waited on, so sign-in moves on to the next Mac server, which uses the same anisette identity and
+  doesn't ask for a new code.
+
+### Changed
+- **Auto no longer tries the Android anisette servers.** With Auto on, sign-in goes through the
+  Mac servers (“SideStore (New)”, “jkcoxson”, “iLoader (Mac ADI)”, StikStore's, and jkcoxson's and
+  StikStore's former Windows servers, which now run Apple's macOS library), then
+  “SideStore (Windows ADI)”. If you last signed in through an Android server, it's still tried
+  first for your saved sign-in, without your password being sent. With an Android server picked
+  in Settings, sign-in now stops and says to choose Auto or a Mac server.
+- **“iLoader (Mac ADI)” is on the anisette server list**, the server iLoader's sign-in library
+  uses since 22 October. “jkcoxson (Windows ADI)” and “StikStore (Windows ADI)” are now listed as
+  Mac servers, which they've become.
 
 ## 1.6.0
 
@@ -117,6 +258,14 @@ All notable changes to SideInstaller are documented here.
   round.
 
 ### Fixed
+- **Proxy VPNs that loop the device's address back to this iPhone now work instead of
+  LocalDevVPN.** ClashMi, Shadowrocket and similar apps can send the Device IP straight back to
+  the iPhone with a direct rule, but since they carry all of the iPhone's traffic, SideInstaller
+  didn't count them as the tunnel: Install waited for it forever, the Pairing and Location pages
+  stayed greyed out, and with “Start LocalDevVPN when needed” on it opened LocalDevVPN, which
+  turned the proxy VPN off (issues #30 and #83). With one of these VPNs on, SideInstaller now
+  checks whether the device answers at the Device IP, which takes half a second at most, and
+  carries on when it does. Nothing changes with LocalDevVPN.
 - **A Device IP copied from LocalDevVPN's main screen no longer fails with “Operation not
   permitted”.** LocalDevVPN's main screen says “Connected to 10.7.1.1/32”, but that's this
   iPhone's own end of the tunnel; the address to connect to is the 10.7.0.1 under its Settings ›

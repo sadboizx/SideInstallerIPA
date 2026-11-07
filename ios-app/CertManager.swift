@@ -201,10 +201,12 @@ final class CertManager: ObservableObject {
 
     /// Writes the certificate SideInstaller signs with and its private key to a
     /// .p12 file protected by `password`, then hands the file to `share`. The
-    /// file is alone in a temporary folder, for `share` to delete when done.
+    /// file is alone in a temporary folder, for `share` to delete when done. An
+    /// empty `password` makes a file that signing apps import without one, but
+    /// a Mac doesn't (see `p12::archive` in rust-core).
     @MainActor
     func export(_ cert: DevCert, password: String, share: @escaping (URL) -> Void) {
-        guard session != nil, !isBusy, !password.isEmpty else { return }
+        guard session != nil, !isBusy else { return }
         let serial = cert.serialNumber
         guard !serial.isEmpty else {
             lastError = ErrorHelp.explained(L("This certificate has no serial number, so it can't be exported."))
@@ -251,21 +253,45 @@ final class CertManager: ObservableObject {
 
     // MARK: - SideStore's certificate
 
-    /// True when SideStore is on this iPhone to ask.
-    var sideStoreInstalled: Bool { engine.sideStoreInstalled }
+    /// True when there's a SideStore certificate to ask for (see
+    /// `Engine.canUseSideStoreCertificate`).
+    var canUseSideStoreCertificate: Bool { engine.canUseSideStoreCertificate }
 
     /// Asks SideStore for its certificate. SideStore asks whether to export it,
     /// then opens a `sideinstaller://certificate` link, which `RootView` hands
-    /// to `importCertificate`. `retryInstall` runs the install again after.
+    /// to `importCertificate`. Inside LiveContainer, where that link can't come
+    /// back, the certificate LiveContainer holds is imported instead.
+    /// `retryInstall` runs the install again after.
     @MainActor
     func requestSideStoreCertificate(retryInstall: Bool) {
         guard !isBusy else { return }
         lastError = nil
         lastSuccess = nil
+        if Engine.runsInLiveContainer {
+            importFromLiveContainer(retryInstall: retryInstall)
+            return
+        }
         engine.requestSideStoreCertificate(retryInstall: retryInstall) { [weak self] in
             self?.lastError = ErrorHelp.explained(L("SideStore isn't installed on this iPhone, so there's no certificate to get from it."))
             self?.engine.log("⛔️ Certificates: \(self?.lastError ?? "")")
         }
+    }
+
+    /// Imports SideStore's certificate from where LiveContainer keeps it
+    /// (issue #95, see `LiveContainerCertificate`).
+    @MainActor
+    private func importFromLiveContainer(retryInstall: Bool) {
+        engine.log("Certificates: inside LiveContainer, SideStore can't send its certificate back, so SideInstaller reads the one LiveContainer holds.")
+        let found = LiveContainerCertificate.find { engine.log($0) }
+        guard !found.isEmpty else {
+            lastError = ErrorHelp.explained(L("Inside LiveContainer, SideStore can't send its certificate back to SideInstaller, and LiveContainer doesn't hold one yet. In LiveContainer's Settings, tap “Import Certificate From SideStore” (sign in to SideStore first if it has no certificate), then try again here."))
+            engine.log("⛔️ Certificates: \(lastError ?? "")")
+            return
+        }
+        runImport(found.map { ImportCandidate(certificate: $0.certificate, source: $0.source) },
+                  title: "the certificate LiveContainer holds for SideStore",
+                  retryInstall: retryInstall,
+                  notOnTeam: L("The certificate LiveContainer holds for SideStore isn't one of this Apple ID's: it has been revoked, or it belongs to another Apple ID. Nothing was changed. If SideStore has made a new one since, tap “Refresh Certificate from SideStore” in LiveContainer's Settings, then try again here."))
     }
 
     /// Signs with the certificate a link brought from now on, once the Apple
@@ -274,25 +300,39 @@ final class CertManager: ObservableObject {
     /// own (error 7460 on a free account) and revoking SideStore's.
     @MainActor
     func importCertificate(_ request: CertificateImport) {
-        guard !isImporting else { return }
+        let cert = request.certificate
+        let source = cert.fromSideStore ? "SideStore's certificate" : "the certificate from the link"
+        runImport([ImportCandidate(certificate: cert, source: source)], title: source,
+                  retryInstall: request.retryInstall,
+                  notOnTeam: L("That certificate isn't one of this Apple ID's: it has been revoked, or it belongs to another Apple ID (SideStore may be signed in with a different one). Nothing was changed."))
+    }
+
+    /// A certificate to check, and where it came from, for the log.
+    private struct ImportCandidate {
+        let certificate: LinkedCertificate
+        let source: String
+    }
+
+    /// Signs with the first of `candidates` that the Apple ID's own
+    /// certificates include. `notOnTeam` is the error when none is.
+    @MainActor
+    private func runImport(_ candidates: [ImportCandidate], title: String,
+                           retryInstall: Bool, notOnTeam: String) {
+        guard !isImporting, !candidates.isEmpty else { return }
         let id = engine.normalizedAppleID, pw = engine.applePassword
         guard !id.isEmpty, !pw.isEmpty else {
             lastError = ErrorHelp.explained(L("No Apple ID saved. Add one in Settings › Account."))
             return
         }
-        let cert = request.certificate
-        let source = cert.fromSideStore ? "SideStore's certificate" : "the certificate from the link"
         isImporting = true
         lastError = nil
         lastSuccess = nil
-        engine.log("=== Certificates: checking \(source) ===")
+        engine.log("=== Certificates: checking \(title) ===")
         Task { @MainActor in
             defer { isImporting = false }
             do {
                 if session == nil { try await signIn(id: id, pw: pw) }
-                let result = try await onQueue {
-                    try self.performImport(p12: cert.data, password: cert.password)
-                }
+                let result = try await importFirstOnTeam(candidates)
                 let name = result.certificate.machineLabel ?? result.certificate.displayName
                 engine.log(result.replacedKey
                     ? "Certificates: signing with \(name) (\(result.certificate.serialNumber)) from now on; nothing was revoked."
@@ -301,7 +341,7 @@ final class CertManager: ObservableObject {
                     certs = list
                     hasLoaded = true
                 }
-                if request.retryInstall {
+                if retryInstall {
                     engine.log("Retrying the install with \(name).")
                     engine.runOneClick()
                 } else {
@@ -310,10 +350,29 @@ final class CertManager: ObservableObject {
                         : L("SideInstaller already signs with “%@”.", name)
                 }
             } catch {
-                lastError = short(error)
+                lastError = error is ImportNotOnTeam ? notOnTeam : short(error)
                 engine.log("⛔️ Certificates: \(lastError ?? "import failed")")
             }
         }
+    }
+
+    /// Imports the first of `candidates` that is one of the Apple ID's
+    /// certificates. One that isn't is passed over while others are left; any
+    /// other failure stops.
+    @MainActor
+    private func importFirstOnTeam(_ candidates: [ImportCandidate]) async throws -> CertImportResult {
+        for (index, candidate) in candidates.enumerated() {
+            if candidates.count > 1 { engine.log("Certificates: trying \(candidate.source) …") }
+            do {
+                return try await onQueue {
+                    try self.performImport(p12: candidate.certificate.data,
+                                           password: candidate.certificate.password)
+                }
+            } catch is ImportNotOnTeam where index < candidates.count - 1 {
+                engine.log("Certificates: \(candidate.source) isn't one of this Apple ID's.")
+            }
+        }
+        throw ImportNotOnTeam()
     }
 
     /// Loads the list if needed, then runs `then`. Used by the Install screen's
@@ -390,6 +449,16 @@ final class CertManager: ObservableObject {
                     engine.log("Apple ID credentials rejected: \(failure)")
                     throw EngineError.message(Engine.credentialErrorMessage)
                 }
+                // Not logged in through an Android-ADI server (-80046).
+                if Engine.isAndroidADISkip(failure) {
+                    engine.log("Certificates: skipping anisette \(idx + 1)/\(servers.count): Apple refuses the sign-in token for anisette from its Android library (-80046).")
+                    appleRefusals.recordTokenRefusal(ani)
+                    failures.skip()
+                    if failures.tried == 0, appleRefusals.rulesOutAll(servers[(idx + 1)...]) {
+                        throw EngineError.message(engine.androidADIRefusalMessage(server: ani))
+                    }
+                    continue
+                }
                 engine.log("Certificates: anisette \(idx + 1)/\(servers.count) failed: \(failure)")
                 failures.failed(ani, error: failure)
                 engine.anisetteFailed(ani, error: failure)
@@ -401,6 +470,13 @@ final class CertManager: ObservableObject {
                 // see `AnisetteServer.AppleRefusals`.
                 if Engine.isAppleOutdatedMacRefusal(failure) {
                     appleRefusals.recordOutdated(ani)
+                }
+                if Engine.isAppleTokenRefusal(failure) {
+                    appleRefusals.recordTokenRefusal(ani)
+                    if appleRefusals.rulesOutAll(servers[(idx + 1)...]) {
+                        engine.log("Certificates: Apple refused the sign-in token (-80046) — stopping.")
+                        throw EngineError.message(engine.appleTokenRefusalMessage(through: ani))
+                    }
                 }
                 if Engine.isAppleServiceRefusal(failure) {
                     appleRefusals.record(ani)
@@ -500,6 +576,10 @@ final class CertManager: ObservableObject {
     /// Error 3 from `si_cert_import`: no certificate on the team has the key.
     private static let importNotOnTeam: Int32 = 3
 
+    /// Thrown for error 3, which the import explains for where the
+    /// certificate came from.
+    private struct ImportNotOnTeam: Error {}
+
     private func performImport(p12: Data, password: String) throws -> CertImportResult {
         guard let session = self.session else { throw EngineError.message("Not signed in.") }
         var json: UnsafeMutablePointer<CChar>?
@@ -520,9 +600,7 @@ final class CertManager: ObservableObject {
         let msg = error.map { String(cString: $0) } ?? "rc=\(rc)"
         error.map { si_string_free($0) }
         engine.log("Certificate import: \(msg)")
-        if rc == Self.importNotOnTeam {
-            throw EngineError.message(L("That certificate isn't one of this Apple ID's: it has been revoked, or it belongs to another Apple ID (SideStore may be signed in with a different one). Nothing was changed."))
-        }
+        if rc == Self.importNotOnTeam { throw ImportNotOnTeam() }
         throw EngineError.message(L("Couldn't use that certificate: %@", msg))
     }
 

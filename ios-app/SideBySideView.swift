@@ -134,11 +134,14 @@ final class SideBySideManager: ObservableObject {
         NetworkStatus.interfaces().first { $0.name == "en0" }?.ipv4
     }
 
-    /// Fraction across all five steps, for the progress bar.
+    /// Fraction across all five steps, for the progress bar. The download and
+    /// install steps also fill their own share as they go.
     var overallProgress: Double {
         let total = Double(SideBySideStep.allCases.count)
         let done = Double(SideBySideStep.allCases.filter { stepStates[$0] == .done }.count)
-        let partial = stepStates[.download] == .active ? downloadProgress : 0
+        var partial = 0.0
+        if stepStates[.download] == .active { partial = downloadProgress }
+        if stepStates[.install] == .active { partial = engine.installProgress }
         return min(1, (done + partial) / total)
     }
 
@@ -645,6 +648,16 @@ final class SideBySideManager: ObservableObject {
                     engine.log("Apple ID credentials rejected: \(failure)")
                     throw EngineError.message(Engine.credentialErrorMessage)
                 }
+                // Not logged in through an Android-ADI server (-80046).
+                if Engine.isAndroidADISkip(failure) {
+                    engine.log("Side by Side: skipping anisette \(index + 1)/\(servers.count): Apple refuses the sign-in token for anisette from its Android library (-80046).")
+                    appleRefusals.recordTokenRefusal(anisette)
+                    failures.skip()
+                    if failures.tried == 0, appleRefusals.rulesOutAll(servers[(index + 1)...]) {
+                        throw EngineError.message(engine.androidADIRefusalMessage(server: anisette))
+                    }
+                    continue
+                }
                 engine.log("Side by Side: anisette \(index + 1)/\(servers.count) failed: \(failure)")
                 failures.failed(anisette, error: failure)
                 engine.anisetteFailed(anisette, error: failure)
@@ -656,6 +669,13 @@ final class SideBySideManager: ObservableObject {
                 // see `AnisetteServer.AppleRefusals`.
                 if Engine.isAppleOutdatedMacRefusal(failure) {
                     appleRefusals.recordOutdated(anisette)
+                }
+                if Engine.isAppleTokenRefusal(failure) {
+                    appleRefusals.recordTokenRefusal(anisette)
+                    if appleRefusals.rulesOutAll(servers[(index + 1)...]) {
+                        engine.log("Side by Side: Apple refused the sign-in token (-80046) — stopping.")
+                        throw EngineError.message(engine.appleTokenRefusalMessage(through: anisette))
+                    }
                 }
                 if Engine.isAppleServiceRefusal(failure) {
                     appleRefusals.record(anisette)
@@ -1043,7 +1063,7 @@ struct SideBySideView: View {
                         focus = nil
                     }
                     .font(.subheadline.weight(.semibold))
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain, sound: .tap)
                     .foregroundStyle(Theme.accent)
                 }
             }
@@ -1122,7 +1142,7 @@ struct SideBySideView: View {
                     Button(L("Clear their details")) { manager.clear() }
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .buttonStyle(.plain)
+                        .buttonStyle(.plain, sound: .tap)
                     if manager.remembersTheirIPhone {
                         Text(L("This iPhone is still paired with theirs. Clearing forgets it."))
                             .font(.caption)

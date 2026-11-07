@@ -115,6 +115,11 @@ struct AboutView: View {
                          title: "so-5699",
                          detail: L("For the Japanese translation."),
                          urlString: "https://github.com/so-5699")
+                AboutRow(systemImage: "character.bubble.fill",
+                         tint: Color(red: 0.25, green: 0.55, blue: 0.95),
+                         title: "kes158",
+                         detail: L("For the Korean translation."),
+                         urlString: "https://github.com/kes158")
             }
         }
     }
@@ -193,11 +198,11 @@ private struct AboutRow: View {
     var body: some View {
         if let action {
             Button(action: action) { content(accessory: "chevron.right") }
-                .buttonStyle(.plain)
+                .buttonStyle(.plain, sound: .tick)
         } else if let url = urlString.flatMap(URL.init(string:)) {
             Button { openURL(url) } label: { content(accessory: "arrow.up.right") }
                 // `.plain` keeps the row from using the accent color.
-                .buttonStyle(.plain)
+                .buttonStyle(.plain, sound: .tick)
         } else {
             content(accessory: nil)
         }
@@ -325,7 +330,7 @@ private struct CryptoDonationsView: View {
                     Label(isCopied ? L("Copied") : L("Copy"),
                           systemImage: isCopied ? "checkmark" : "doc.on.doc")
                 }
-                .buttonStyle(PrimaryButtonStyle())
+                .buttonStyle(PrimaryButtonStyle(sound: .rise))
             }
             .frame(maxWidth: .infinity)
         }
