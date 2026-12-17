@@ -1,0 +1,77 @@
+version: 2.1
+
+jobs:
+  build-unsigned-ipa:
+    macos:
+      xcode: 27.1.0
+    resource_class: m4pro.medium
+    environment:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      VERSION: "2.6.1"
+      OUTPUT: "build/SideInstaller.ipa"
+      DERIVED_DATA: "build/DerivedData"
+    steps:
+      - checkout
+
+      - restore_cache:
+          keys:
+            - cargo-ios-v1-{{ checksum "rust-core/Cargo.lock" }}
+            - cargo-ios-v1-
+
+      - run:
+          name: Show Xcode and install build tools
+          command: |
+            set -euo pipefail
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              brew install xcodegen
+            fi
+
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable
+            fi
+
+            if [ -f "$HOME/.cargo/env" ]; then
+              # shellcheck disable=SC1091
+              . "$HOME/.cargo/env"
+            fi
+
+            rustup target add aarch64-apple-ios
+            xcodegen --version
+            cargo --version
+            rustc --version
+
+      - run:
+          name: Build unsigned SideInstaller IPA
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            if [ -f "$HOME/.cargo/env" ]; then
+              # shellcheck disable=SC1091
+              . "$HOME/.cargo/env"
+            fi
+            bash scripts/build-ipa.sh
+
+      - save_cache:
+          key: cargo-ios-v1-{{ checksum "rust-core/Cargo.lock" }}
+          paths:
+            - ~/.cargo/registry
+            - ~/.cargo/git
+            - rust-core/target
+
+      - store_artifacts:
+          path: build/SideInstaller.ipa
+          destination: SideInstaller.ipa
+
+workflows:
+  build-sideinstaller:
+    jobs:
+      - build-unsigned-ipa:
+          filters:
+            branches:
+              only:
+                - circleci-build
